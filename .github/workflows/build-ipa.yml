@@ -1,0 +1,95 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Build unsigned VoiceWrite AI IPA
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select the newest stable Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
+          if [ -z "$X" ]; then X=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true); fi
+          if [ -n "$X" ]; then sudo xcode-select -s "$X/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen || brew upgrade xcodegen
+
+      - name: Generate VoiceWriteAI.xcodeproj
+        run: xcodegen generate
+
+      - name: Build (Release, iphoneos, unsigned)
+        run: |
+          xcodebuild -project VoiceWriteAI.xcodeproj -scheme VoiceWriteAI -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" build \
+            > build.log 2>&1 || { echo "::group::errors"; grep -E "error:" build.log | sort -u | head -150; echo "::endgroup::"; tail -80 build.log; exit 1; }
+          grep -E "warning:" build.log | grep -v deprecated | sort -u | head -40 || true
+          tail -5 build.log
+
+      - name: Verify app + keyboard extension
+        run: |
+          set -e
+          APP=build/Release-iphoneos/VoiceWriteAI.app
+          APPEX="$APP/PlugIns/VoiceWriteKeyboard.appex"
+          plutil -lint "$APP/Info.plist" "$APPEX/Info.plist"
+          test -f "$APP/VoiceWriteAI"
+          test -f "$APPEX/VoiceWriteKeyboard"
+          file "$APP/VoiceWriteAI" | tee /dev/stderr | grep -q arm64
+          file "$APPEX/VoiceWriteKeyboard" | tee /dev/stderr | grep -q arm64
+          lipo -info "$APP/VoiceWriteAI" "$APPEX/VoiceWriteKeyboard"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APPEX/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$APPEX/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPrincipalClass" "$APPEX/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" "$APP/Info.plist"
+          ls -la "$APP" "$APPEX"
+
+      - name: Ad-hoc sign with entitlements (so sideload signers see the App Group)
+        run: |
+          set -e
+          APP=build/Release-iphoneos/VoiceWriteAI.app
+          codesign -f -s - --entitlements Keyboard/VoiceWriteKeyboard.entitlements "$APP/PlugIns/VoiceWriteKeyboard.appex"
+          codesign -f -s - --entitlements App/VoiceWriteAI.entitlements "$APP"
+          codesign -d --entitlements - "$APP" || true
+
+      - name: Package IPA
+        run: |
+          set -e
+          rm -rf Payload VoiceWriteAI-unsigned.ipa
+          mkdir Payload
+          cp -R build/Release-iphoneos/VoiceWriteAI.app Payload/
+          zip -qry VoiceWriteAI-unsigned.ipa Payload
+          ls -lh VoiceWriteAI-unsigned.ipa
+          unzip -l VoiceWriteAI-unsigned.ipa | grep -E "VoiceWriteAI$|VoiceWriteKeyboard$|Info.plist"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceWriteAI-unsigned-ipa
+          path: VoiceWriteAI-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
