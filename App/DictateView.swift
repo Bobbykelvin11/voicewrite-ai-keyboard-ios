@@ -23,6 +23,11 @@ struct DictateView: View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 16) {
+                    if dm.isRecording && dm.liveToKeyboard { liveBanner }
+                    if !LiveBridge.shared.available {
+                        Label("App Group missing — keep App Groups enabled when you sign for instant live typing. Using clipboard hand-off for now.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote).foregroundColor(.orange).card()
+                    }
                     controls
                     micSection
                     if let e = dm.errorMessage {
@@ -38,7 +43,8 @@ struct DictateView: View {
         }
         .navigationViewStyle(.stack)
         .onChange(of: state.startToken) { _ in
-            if !dm.isRecording { dm.start() }
+            dm.start(live: state.launchedFromKeyboard)
+            state.launchedFromKeyboard = false
         }
         .onChange(of: dm.isRecording) { rec in
             if !rec && !dm.cleanText.isEmpty { afterStop() }
@@ -100,9 +106,12 @@ struct DictateView: View {
             .buttonStyle(.plain)
             .onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse.toggle() } }
             Text(dm.status).font(.subheadline).foregroundColor(.secondary)
-            if state.launchedFromKeyboard && dm.isRecording {
-                Text("Speak now — when you stop, your clean text goes straight back to the keyboard.")
-                    .font(.footnote).multilineTextAlignment(.center).foregroundColor(.secondary)
+            if !dm.isRecording {
+                Button { dm.start(live: true) } label: {
+                    Label("Start live keyboard typing", systemImage: "keyboard.badge.waveform")
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
             }
         }
         .frame(maxWidth: .infinity)
@@ -154,6 +163,30 @@ struct DictateView: View {
         .card()
     }
 
+    private var liveBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle().fill(dm.isPaused ? Color.orange : Color.red).frame(width: 12, height: 12)
+                    .opacity(pulse || dm.isPaused ? 1 : 0.35)
+                Text(dm.isPaused ? "Mic is PAUSED" : "Mic is LIVE").font(.headline)
+                Spacer()
+                Button(dm.isPaused ? "Resume" : "Pause") { dm.toggleLive() }.buttonStyle(.bordered)
+                Button("Stop") { dm.stop() }.buttonStyle(.borderedProminent).tint(.red)
+            }
+            Text("Mic is LIVE — tap the top-left Back button to return to your app and keep talking. Your words will type straight into the keyboard.")
+                .font(.subheadline)
+            if !dm.livePartial.isEmpty {
+                Text(dm.livePartial).font(.callout).foregroundColor(.secondary).lineLimit(3)
+            } else if !dm.lastFinal.isEmpty {
+                Text("Last typed: " + dm.lastFinal).font(.callout).foregroundColor(.secondary).lineLimit(3)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.red.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.red.opacity(0.4), lineWidth: 1))
+    }
+
     private var banner: some View {
         HStack(alignment: .top) {
             Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
@@ -182,14 +215,14 @@ struct DictateView: View {
     }
 
     private func afterStop() {
+        if dm.liveToKeyboard { return } // already typed live into the keyboard
         Task {
             let preset = DictateView.tonePresets.first { $0.0 == tone }?.1
             if preset != nil || SharedStore.shared.aiConfigured { await dm.applyTone(preset) }
             await MainActor.run {
-                if state.launchedFromKeyboard || autoSend {
+                if autoSend {
                     dm.sendToKeyboard()
                     withAnimation { sentBanner = true }
-                    state.launchedFromKeyboard = false
                 }
             }
         }

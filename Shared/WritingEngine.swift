@@ -38,26 +38,42 @@ public struct ToneResult {
 }
 
 public enum RewriteStyle: String, CaseIterable, Identifiable {
-    case fixGrammar = "Fix Grammar", cleanEnglish = "Clean English", professional = "Professional"
-    case friendly = "Friendly", concise = "Shorter", expand = "Expand", confident = "Confident", reply = "Reply Draft"
+    case improve = "Improve", fixGrammar = "Fix Grammar", cleanEnglish = "Clean English", smoother = "Make Smoother"
+    case professional = "Professional", friendly = "Friendly", casual = "Casual", concise = "Shorter", expand = "More Detailed"
+    case confident = "Confident", romantic = "Romantic", flirty = "Flirty", sweet = "Sweet & Caring"
+    case funny = "Funny", apologetic = "Apologetic", reply = "Reply Draft"
     public var id: String { rawValue }
+    /// Tones offered in the Tones drawer.
+    public static let tones: [RewriteStyle] = [.romantic, .flirty, .sweet, .friendly, .casual, .funny, .apologetic, .confident, .professional, .cleanEnglish]
+    /// Sub-options in the Improve drawer.
+    public static let improveOptions: [RewriteStyle] = [.improve, .fixGrammar, .smoother, .concise, .expand, .professional, .romantic, .cleanEnglish]
     public var icon: String {
         switch self {
-        case .fixGrammar: return "checkmark.seal"; case .cleanEnglish: return "globe.europe.africa"
-        case .professional: return "briefcase"; case .friendly: return "face.smiling"
-        case .concise: return "scissors"; case .expand: return "text.append"
-        case .confident: return "bolt"; case .reply: return "arrowshape.turn.up.left"
+        case .improve: return "wand.and.stars"; case .fixGrammar: return "checkmark.seal"
+        case .cleanEnglish: return "globe.europe.africa"; case .smoother: return "water.waves"
+        case .professional: return "briefcase"; case .friendly: return "face.smiling"; case .casual: return "cup.and.saucer"
+        case .concise: return "scissors"; case .expand: return "text.append"; case .confident: return "bolt"
+        case .romantic: return "heart"; case .flirty: return "eyes"; case .sweet: return "hands.sparkles"
+        case .funny: return "theatermasks"; case .apologetic: return "hand.raised"; case .reply: return "arrowshape.turn.up.left"
         }
     }
     public var instruction: String {
         switch self {
+        case .improve: return "Polish this text: fix grammar and spelling, turn any Nigerian Pidgin or Nigerian English into clean proper English, and improve clarity and flow. Keep the meaning and tone."
         case .fixGrammar: return "Fix all spelling, grammar and punctuation mistakes. Keep the meaning, wording and tone otherwise unchanged."
         case .cleanEnglish: return "The text may be Nigerian Pidgin or Nigerian English dictation with filler words. Rewrite it as clean, natural, proper standard English with correct grammar. Keep the meaning and every fact."
+        case .smoother: return "Rewrite so it reads smoothly and naturally, with good flow between sentences. Keep the meaning."
         case .professional: return "Rewrite in a polished, professional and formal tone suitable for work email."
-        case .friendly: return "Rewrite in a warm, friendly, casual tone."
+        case .friendly: return "Rewrite in a warm, friendly tone."
+        case .casual: return "Rewrite in a relaxed, casual texting tone."
         case .concise: return "Rewrite to be shorter and more concise. Remove filler and redundancy, keep all key facts."
         case .expand: return "Expand the text with a bit more helpful detail and context, in clear proper English."
-        case .confident: return "Rewrite to sound confident and assertive. Remove hedging words like maybe, just, I think."
+        case .confident: return "Rewrite to sound confident and direct. Remove hedging words like maybe, just, I think."
+        case .romantic: return "Rewrite as a loving, romantic message to a partner. Keep it natural and sincere."
+        case .flirty: return "Rewrite in a playful, flirty, charming tone. Keep it tasteful."
+        case .sweet: return "Rewrite in a sweet, caring, affectionate tone that shows you care about the person."
+        case .funny: return "Rewrite with light humour and wit while keeping the message."
+        case .apologetic: return "Rewrite as a sincere, warm apology."
         case .reply: return "Write a short, natural reply to this message, in clean proper English. Output only the reply."
         }
     }
@@ -234,7 +250,11 @@ public final class WritingEngine {
         "fine": "fine", "kampe": "fine", "okay": "okay", "ok": "okay", "tire": "tired", "happy": "happy",
         "busy": "busy", "here": "here", "there": "there", "house": "at home", "office": "at the office",
         "school": "at school", "inside": "inside", "outside": "outside", "road": "on the way", "alright": "fine",
-        "sick": "sick", "hungry": "hungry", "ready": "ready", "around": "around", "for": "for"
+        "sick": "sick", "hungry": "hungry", "miss": "missing", "love": "loving", "feel": "feeling", "plan": "planning",
+        "reason": "thinking about", "hope": "hoping", "smile": "smiling", "dream": "dreaming", "chat": "chatting", "text": "texting",
+        "move": "moving", "dress": "dressing up", "bath": "bathing", "baff": "bathing", "rush": "rushing", "jog": "jogging", "shop": "shopping",
+        "study": "studying", "teach": "teaching", "fix": "fixing", "wash": "washing", "clean": "cleaning", "hustle": "hustling",
+        "grind": "grinding", "manage": "managing", "struggle": "struggling", "suffer": "suffering", "enter": "entering", "ready": "ready", "around": "around", "for": "for"
     ]
 
     static let participles: [String: String] = [
@@ -501,6 +521,8 @@ public final class WritingEngine {
         s = RX.sub(s, "^(hey|hi|hello|dear \\w+|good morning|good afternoon|good evening)\\s+(?=[a-z])", "$1, ")
         s = capitalizeFirst(s)
         s = RX.sub(s, "([.!?]\\s+|\\n\\s*)([a-z])", preserveCase: false) { g in g[1] + g[2].uppercased() }
+        s = RX.sub(s, "\\b(how are you|how are you doing|how are you all|what is happening|where are you|what are you doing|what do you want|is it that you)\\.", "$1?")
+        s = RX.sub(s, "^(please)\\s+(I|we|you|let)\\b", "$1, $2")
         let lines = s.components(separatedBy: "\n").map { line -> String in
             let t = line.trimmingCharacters(in: .whitespaces)
             guard let last = t.last, !t.isEmpty else { return t }
@@ -845,6 +867,58 @@ public final class WritingEngine {
             var out = "I wanted to reach out about the following. " + full
             out += isRequest ? " I would really appreciate your help with this, and please let me know if you need any more details from me." : " Please let me know if you have any questions or would like more details."
             return punctuate(out)
+        case .improve:
+            var o = DictationOptions(); o.vocabulary = vocabulary; o.numberedLists = false; o.spokenPunctuation = false
+            var t = processDictation(base, o)
+            t = apply(check(t, includePidgin: false, spelling: false).filter { $0.kind == .conciseness }, to: t)
+            return punctuate(fixGrammar(t, vocabulary: vocabulary))
+        case .smoother:
+            var t = rewrite(base, style: .improve, vocabulary: vocabulary)
+            t = RX.sub(t, "\\b(and then|and so|so then)\\b", "then")
+            t = RX.sub(t, "\\.\\s+(And|But|So)\\s", preserveCase: false) { g in ", " + g[1].lowercased() + " " }
+            return punctuate(contract(t))
+        case .casual:
+            var t = contract(rewrite(base, style: .improve, vocabulary: vocabulary))
+            let map: [(String, String)] = [("hello", "Hey"), ("good day", "Hey"), ("thank you", "thanks"), ("regards", "Cheers"),
+                ("I would like", "I'd like"), ("purchase", "buy"), ("assist", "help"), ("however", "but"), ("therefore", "so"),
+                ("going to", "gonna"), ("want to", "wanna"), ("yes", "yeah")]
+            for (a, b) in map { t = RX.sub(t, RX.word(a)) { _ in b } }
+            if t.hasSuffix("."), sentences(t).count <= 2 { t.removeLast() }
+            return t
+        case .romantic:
+            var t = rewrite(base, style: .improve, vocabulary: vocabulary)
+            let map: [(String, String)] = [("i like you", "I adore you"), ("i miss you", "I miss you so much"),
+                ("good morning", "Good morning, my love"), ("good night", "Good night, my love. Sweet dreams"),
+                ("see you", "I can't wait to see you"), ("thank you", "Thank you, my love"), ("i love you", "I love you so much")]
+            for (a, b) in map { t = RX.sub(t, RX.word(a)) { _ in b } }
+            if !RX.has(t, "\\b(babe|baby|my love|darling|sweetheart|dear)\\b") {
+                t = "My love, " + (t.first.map { String($0).lowercased() } ?? "") + t.dropFirst()
+                t = RX.sub(t, "^My love, i\\b", "My love, I", ci: false)
+            }
+            return t + " ❤️"
+        case .flirty:
+            var t = contract(rewrite(base, style: .improve, vocabulary: vocabulary))
+            let map: [(String, String)] = [("hi", "Hey you"), ("hello", "Hey you"), ("what are you doing", "what are you up to, trouble"),
+                ("i miss you", "I kinda miss you… a lot"), ("see you", "can't wait to see you"), ("how are you", "how's the cutest person doing")]
+            for (a, b) in map { t = RX.sub(t, RX.word(a)) { _ in b } }
+            return t + " 😉"
+        case .sweet:
+            var t = rewrite(base, style: .improve, vocabulary: vocabulary)
+            t = RX.sub(t, RX.word("are you okay")) { _ in "are you doing okay? I've been thinking about you" }
+            t = RX.sub(t, RX.word("how are you")) { _ in "how are you feeling today" }
+            if !RX.has(t, "take care") { t += " Take care of yourself, okay? 🤗" }
+            return t
+        case .funny:
+            let t = contract(rewrite(base, style: .improve, vocabulary: vocabulary))
+            let quips = [" 😂", " (No pressure… okay, a little pressure 😅)", " I'm basically a genius, I know 😎", " Don't laugh 😂", " Send help and snacks 🍿"]
+            let idx = abs(base.unicodeScalars.reduce(0) { $0 &+ Int($1.value) }) % quips.count
+            var out = RX.sub(t, RX.word("i'm tired")) { _ in "I'm running on 2% battery" }
+            out = RX.sub(out, RX.word("i'm hungry")) { _ in "my stomach is filing a complaint" }
+            return out + quips[idx]
+        case .apologetic:
+            var t = rewrite(base, style: .improve, vocabulary: vocabulary)
+            if !RX.has(t, "\\b(sorry|apologi[sz]e)\\b") { t = "I'm really sorry. " + t }
+            return t + " I hope you can forgive me."
         case .reply:
             return replies(to: base).first ?? "Thanks for your message!"
         }

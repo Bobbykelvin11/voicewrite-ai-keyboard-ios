@@ -73,13 +73,14 @@ struct SetupGuide: View {
                     Label("Open Settings", systemImage: "gear")
                 }
             }
-            Section(header: Text("Dictate into any app")) {
-                step(1, "Tap the purple 🎙 button on the keyboard. VoiceWrite AI opens and starts listening right away.")
-                step(2, "Speak normally — Nigerian English or Pidgin. Tap stop.")
-                step(3, "Tap ◀ at the top-left of the screen to go back. Your clean English is inserted automatically (or tap “Paste dictation”).")
+            Section(header: Text("Live voice typing in any app")) {
+                step(1, "Tap 🎙 on the keyboard. The first time, VoiceWrite AI opens and the mic goes LIVE.")
+                step(2, "Tap ◀ at the top-left to go back to WhatsApp, Notes, Instagram… and keep talking.")
+                step(3, "Your words type straight into the text box as you speak, then get cleaned into proper English when you pause.")
+                step(4, "While the mic is warm, tap 🎙 (or ■ Stop) on the keyboard to pause/resume without leaving the app.")
             }
             Section(header: Text("In the keyboard")) {
-                Text("• Live spelling/grammar chips and “Fix all”\n• ✨ Tone & Rewrite drawer: Fix Grammar, Clean English, Professional, Friendly, Shorter, Expand, Confident, Reply Draft\n• Snippets drawer and typed shortcuts\n• Emoji, accents (hold a vowel), space-bar cursor (slide on space), double-space full stop, caps lock (double-tap shift)")
+                Text("• Top bar: 🎙 Mic, Reply (smart replies: Romantic, Flirty, Sweet, Friendly, Apology, Professional), Improve, Tones (Romantic, Flirty, Sweet, Friendly, Casual, Funny, Apologetic, Confident, Professional, Clean English)\n• Suggestion bar with autocorrect on space (backspace undoes it), grammar chips and “Fix all”\n• Snippets drawer and typed shortcuts\n• Emoji, accents (hold a vowel), space-bar cursor (slide on space), double-space full stop, caps lock (double-tap shift)")
                     .font(.footnote)
             }
             Section(header: Text("Status")) {

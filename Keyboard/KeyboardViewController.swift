@@ -24,10 +24,12 @@ final class KeyButton: UIButton {
 
 final class KeyboardViewController: UIInputViewController {
     enum Mode { case letters, numbers, symbols, emoji }
-    enum Panel { case none, rewrite, snippets }
+    enum Panel { case none, reply, improve, tones, snippets }
+    enum LiveStatus { case idle, listening, paused }
 
     private let store = SharedStore.shared
     private let engine = WritingEngine.shared
+    private let bridge = LiveBridge.shared
 
     private var mode: Mode = .letters
     private var panel: Panel = .none
@@ -36,11 +38,11 @@ final class KeyboardViewController: UIInputViewController {
     private var lastShiftTap = Date.distantPast
     private var lastSpaceTap = Date.distantPast
 
-    private let toolbar = UIView()
+    // Chrome
+    private let actionBar = UIStackView()
+    private let micButton = UIButton(type: .system)
     private let chipScroll = UIScrollView()
     private let chipStack = UIStackView()
-    private let micButton = UIButton(type: .system)
-    private let aiButton = UIButton(type: .system)
     private let keyArea = UIView()
     private let panelArea = UIView()
     private let toast = UILabel()
@@ -52,8 +54,26 @@ final class KeyboardViewController: UIInputViewController {
     private var panAccum: CGFloat = 0
     private var undoText: String?
     private var accentPopup: UIStackView?
+    private var accentBaseInserted = false
     private var suggestionWork: DispatchWorkItem?
     private lazy var haptic = UIImpactFeedbackGenerator(style: .light)
+    private var lastAutocorrect: (original: String, replacement: String)?
+    private var replyCategory = 0
+
+    // Live voice typing
+    private var liveTimer: Timer?
+    private var liveUtterance: Int64 = 0
+    private var liveAbandoned: Int64 = 0
+    private var insertedLive = ""
+    private var liveStatus: LiveStatus = .idle
+    private var lastConsumed: Int64 {
+        get { Int64(UserDefaults.standard.double(forKey: "vw.lastConsumedFinal")) }
+        set { UserDefaults.standard.set(Double(newValue), forKey: "vw.lastConsumedFinal") }
+    }
+    private var lastPasteChange: Int {
+        get { UserDefaults.standard.integer(forKey: "vw.lastPasteChange") }
+        set { UserDefaults.standard.set(newValue, forKey: "vw.lastPasteChange") }
+    }
 
     private var dark: Bool {
         textDocumentProxy.keyboardAppearance == .dark || traitCollection.userInterfaceStyle == .dark
@@ -71,6 +91,8 @@ final class KeyboardViewController: UIInputViewController {
         buildChrome()
         rebuildKeys()
         NotificationCenter.default.addObserver(self, selector: #selector(hostForeground), name: .NSExtensionHostWillEnterForeground, object: nil)
+        bridge.observe(LiveBridge.transcriptUpdated) { [weak self] in self?.pollLive() }
+        haptic.prepare()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -78,7 +100,29 @@ final class KeyboardViewController: UIInputViewController {
         updateHeight()
         checkPendingDictation()
         updateAutoShift()
+        startLiveTimer()
         refreshToolbar()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // Anything you said while the keyboard was hidden gets typed now.
+        pollLive()
+        // Keys respond instantly: don't let the system delay touches near screen edges.
+        var v: UIView? = view
+        while let cur = v {
+            cur.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
+            v = cur.superview
+        }
+        view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        liveTimer?.invalidate(); liveTimer = nil
+        // An utterance half-typed here must not be re-typed in another app.
+        if liveUtterance != 0 { liveAbandoned = liveUtterance; lastConsumed = max(lastConsumed, liveUtterance) }
+        liveUtterance = 0; insertedLive = ""
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -100,7 +144,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func hostForeground() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.checkPendingDictation(); self?.refreshToolbar()
+            self?.checkPendingDictation(); self?.pollLive(); self?.refreshToolbar()
         }
     }
 
@@ -110,7 +154,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func updateHeight() {
-        let h: CGFloat = isLandscape ? 196 : 266
+        let h: CGFloat = isLandscape ? 230 : 300
         if let c = heightConstraint { c.constant = h } else {
             let c = view.heightAnchor.constraint(equalToConstant: h)
             c.priority = UILayoutPriority(999)
@@ -121,22 +165,49 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: Chrome
 
+    private func barButton(_ title: String, _ icon: String, _ action: Selector) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setImage(UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+        b.setTitle(" " + title, for: .normal)
+        b.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        b.titleLabel?.adjustsFontSizeToFitWidth = true
+        b.tintColor = accent
+        b.setTitleColor(accent, for: .normal)
+        b.backgroundColor = accent.withAlphaComponent(0.12)
+        b.layer.cornerRadius = 15
+        b.addTarget(self, action: action, for: .touchUpInside)
+        return b
+    }
+
     private func buildChrome() {
         view.backgroundColor = bgColor
-        [toolbar, keyArea, panelArea, toast].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; view.addSubview($0) }
+        [actionBar, chipScroll, keyArea, panelArea, toast].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; view.addSubview($0) }
         panelArea.isHidden = true
 
         micButton.setImage(UIImage(systemName: "mic.fill"), for: .normal)
         micButton.tintColor = .white
         micButton.backgroundColor = accent
-        micButton.layer.cornerRadius = 17
+        micButton.layer.cornerRadius = 16
         micButton.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
         micButton.accessibilityLabel = "Dictate with VoiceWrite AI"
+        micButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
-        aiButton.setImage(UIImage(systemName: "sparkles"), for: .normal)
-        aiButton.tintColor = accent
-        aiButton.addTarget(self, action: #selector(toggleRewritePanel), for: .touchUpInside)
-        aiButton.accessibilityLabel = "Tone and rewrite"
+        let emojiB = UIButton(type: .system)
+        emojiB.setImage(UIImage(systemName: "face.smiling"), for: .normal)
+        emojiB.tintColor = textColor
+        emojiB.addTarget(self, action: #selector(emojiTapped), for: .touchUpInside)
+        emojiB.widthAnchor.constraint(equalToConstant: 30).isActive = true
+
+        actionBar.axis = .horizontal
+        actionBar.spacing = 6
+        actionBar.distribution = .fill
+        actionBar.alignment = .fill
+        let reply = barButton("Reply", "arrowshape.turn.up.left.fill", #selector(replyTapped))
+        let improve = barButton("Improve", "wand.and.stars", #selector(improveTapped))
+        let tones = barButton("Tones", "theatermasks.fill", #selector(tonesTapped))
+        [micButton, reply, improve, tones, emojiB].forEach { actionBar.addArrangedSubview($0) }
+        reply.widthAnchor.constraint(equalTo: improve.widthAnchor).isActive = true
+        tones.widthAnchor.constraint(equalTo: improve.widthAnchor).isActive = true
 
         chipStack.axis = .horizontal
         chipStack.spacing = 6
@@ -144,7 +215,6 @@ final class KeyboardViewController: UIInputViewController {
         chipScroll.showsHorizontalScrollIndicator = false
         chipScroll.addSubview(chipStack)
         chipStack.translatesAutoresizingMaskIntoConstraints = false
-        [micButton, aiButton, chipScroll].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; toolbar.addSubview($0) }
 
         toast.textAlignment = .center
         toast.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -156,37 +226,29 @@ final class KeyboardViewController: UIInputViewController {
         toast.numberOfLines = 2
 
         NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: view.topAnchor),
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 44),
-            micButton.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 6),
-            micButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            micButton.widthAnchor.constraint(equalToConstant: 34),
-            micButton.heightAnchor.constraint(equalToConstant: 34),
-            aiButton.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -6),
-            aiButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            aiButton.widthAnchor.constraint(equalToConstant: 36),
-            aiButton.heightAnchor.constraint(equalToConstant: 36),
-            chipScroll.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 6),
-            chipScroll.trailingAnchor.constraint(equalTo: aiButton.leadingAnchor, constant: -4),
-            chipScroll.topAnchor.constraint(equalTo: toolbar.topAnchor),
-            chipScroll.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            actionBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
+            actionBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            actionBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            actionBar.heightAnchor.constraint(equalToConstant: 32),
+            chipScroll.topAnchor.constraint(equalTo: actionBar.bottomAnchor, constant: 2),
+            chipScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            chipScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            chipScroll.heightAnchor.constraint(equalToConstant: 38),
             chipStack.leadingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.leadingAnchor),
             chipStack.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
             chipStack.topAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.topAnchor),
             chipStack.bottomAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.bottomAnchor),
             chipStack.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor),
-            keyArea.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            keyArea.topAnchor.constraint(equalTo: chipScroll.bottomAnchor),
             keyArea.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyArea.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             keyArea.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            panelArea.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            panelArea.topAnchor.constraint(equalTo: chipScroll.bottomAnchor),
             panelArea.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             panelArea.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             panelArea.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             toast.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            toast.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 6),
+            toast.topAnchor.constraint(equalTo: chipScroll.bottomAnchor, constant: 6),
             toast.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -40),
             toast.heightAnchor.constraint(greaterThanOrEqualToConstant: 30)
         ])
@@ -200,27 +262,26 @@ final class KeyboardViewController: UIInputViewController {
     private func showToast(_ text: String) {
         toast.text = "  " + text + "  "
         view.bringSubviewToFront(toast)
+        toast.layer.removeAllAnimations()
         UIView.animate(withDuration: 0.2) { self.toast.alpha = 1 }
-        UIView.animate(withDuration: 0.3, delay: 2.0, options: [], animations: { self.toast.alpha = 0 })
+        UIView.animate(withDuration: 0.3, delay: 2.0, options: [.beginFromCurrentState], animations: { self.toast.alpha = 0 })
     }
 
     private func feedback() {
-        if store.haptics { haptic.impactOccurred(intensity: 0.6) }
+        if store.haptics { haptic.impactOccurred(intensity: 0.6); haptic.prepare() }
         if store.keyClicks { AudioServicesPlaySystemSound(1104) }
     }
 
-    // MARK: Layouts
+    // MARK: Layouts (QWERTY / 123 / #+=)
 
     private func letters(_ s: String) -> [KeySpec] { s.map { KeySpec(.char(String($0))) } }
 
     private func layoutRows() -> [[KeySpec]] {
-        let bottom: [KeySpec] = [
-            KeySpec(mode == .letters ? .numbers : .abc, 1.3),
-            KeySpec(needsInputModeSwitchKey ? .globe : .emoji, 1.1),
-            KeySpec(needsInputModeSwitchKey ? .emoji : .mic, 1.1),
-            KeySpec(.space, 4.4),
-            KeySpec(.ret, 2.1)
-        ]
+        var bottom: [KeySpec] = [KeySpec(mode == .letters ? .numbers : .abc, 1.3)]
+        if needsInputModeSwitchKey { bottom.append(KeySpec(.globe, 1.1)) }
+        bottom.append(KeySpec(.mic, 1.1))
+        bottom.append(KeySpec(.space, needsInputModeSwitchKey ? 4.4 : 5.5))
+        bottom.append(KeySpec(.ret, 2.1))
         switch mode {
         case .letters, .emoji:
             return [letters("qwertyuiop"), letters("asdfghjkl"),
@@ -285,6 +346,7 @@ final class KeyboardViewController: UIInputViewController {
             for spec in row {
                 let w = spec.units * u
                 keyButtons[i].frame = CGRect(x: x, y: y, width: w, height: rowH)
+                keyButtons[i].layer.shadowPath = UIBezierPath(roundedRect: keyButtons[i].bounds, cornerRadius: 6).cgPath
                 x += w + hGap
                 i += 1
             }
@@ -298,18 +360,21 @@ final class KeyboardViewController: UIInputViewController {
         b.layer.shadowRadius = 0
         b.layer.shadowOffset = CGSize(width: 0, height: 1)
         b.titleLabel?.font = .systemFont(ofSize: 23)
+        b.isExclusiveTouch = false
         switch b.kind {
         case .char(let c):
             b.setTitle(c, for: .normal)
-            b.addTarget(self, action: #selector(charTapped(_:)), for: .touchUpInside)
+            // Fire on touch-down for instant typing.
+            b.addTarget(self, action: #selector(charTapped(_:)), for: .touchDown)
             if KeyboardViewController.accents[c] != nil {
                 let lp = UILongPressGestureRecognizer(target: self, action: #selector(accentLongPress(_:)))
                 lp.minimumPressDuration = 0.45
+                lp.cancelsTouchesInView = false
                 b.addGestureRecognizer(lp)
             }
         case .shift:
             b.isSpecial = true
-            b.addTarget(self, action: #selector(shiftTapped), for: .touchUpInside)
+            b.addTarget(self, action: #selector(shiftTapped), for: .touchDown)
         case .delete:
             b.isSpecial = true
             b.setImage(UIImage(systemName: "delete.left"), for: .normal)
@@ -325,23 +390,23 @@ final class KeyboardViewController: UIInputViewController {
             b.addTarget(self, action: #selector(emojiTapped), for: .touchUpInside)
         case .mic:
             b.isSpecial = true
-            b.setImage(UIImage(systemName: "mic"), for: .normal)
+            b.setImage(UIImage(systemName: "mic.fill"), for: .normal)
             b.addTarget(self, action: #selector(micTapped), for: .touchUpInside)
         case .abc:
             b.isSpecial = true; b.setTitle("ABC", for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 16)
-            b.addTarget(self, action: #selector(abcTapped), for: .touchUpInside)
+            b.addTarget(self, action: #selector(abcTapped), for: .touchDown)
         case .numbers:
             b.isSpecial = true; b.setTitle("123", for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 16)
-            b.addTarget(self, action: #selector(numbersTapped), for: .touchUpInside)
+            b.addTarget(self, action: #selector(numbersTapped), for: .touchDown)
         case .symbols:
             b.isSpecial = true; b.setTitle("#+=", for: .normal)
             b.titleLabel?.font = .systemFont(ofSize: 16)
-            b.addTarget(self, action: #selector(symbolsTapped), for: .touchUpInside)
+            b.addTarget(self, action: #selector(symbolsTapped), for: .touchDown)
         case .space:
-            b.setTitle("VoiceWrite AI", for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 15)
+            b.setTitle("space", for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 16)
             b.addTarget(self, action: #selector(spaceTapped), for: .touchUpInside)
             let pan = UIPanGestureRecognizer(target: self, action: #selector(spacePan(_:)))
             b.addGestureRecognizer(pan)
@@ -362,9 +427,10 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             b.setTitleColor(textColor, for: .normal)
         }
-        if b.kind == .shift && (shift || capsLock) { bg = dark ? .white : .white }
+        if b.kind == .shift && (shift || capsLock) { bg = .white }
+        if b.kind == .mic && liveStatus == .listening { bg = .systemRed }
         b.backgroundColor = bg
-        b.tintColor = (b.kind == .shift && (shift || capsLock)) ? .black : textColor
+        b.tintColor = (b.kind == .shift && (shift || capsLock)) ? .black : (b.kind == .mic && liveStatus == .listening ? .white : textColor)
     }
 
     private func updateReturnTitle() {
@@ -402,10 +468,13 @@ final class KeyboardViewController: UIInputViewController {
         guard case .char(var c) = b.kind else { return }
         dismissAccentPopup()
         if mode == .letters && (shift || capsLock) { c = c.uppercased() }
-        insert(c)
+        proxy.insertText(c)   // insert first, feedback after: lowest latency
         feedback()
+        lastAutocorrect = nil
+        accentBaseInserted = true
         if mode == .letters && shift && !capsLock { shift = false; updateShiftLabels() }
-        if mode != .letters && (c == "'" ) { mode = .letters; rebuildKeys() }
+        if mode != .letters && c == "'" { mode = .letters; rebuildKeys() }
+        scheduleSuggestions()
     }
 
     @objc private func shiftTapped() {
@@ -419,21 +488,25 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func deleteDown() {
+        // Backspace right after an autocorrect restores what you typed.
+        if let ac = lastAutocorrect, (proxy.documentContextBeforeInput ?? "").hasSuffix(ac.replacement + " ") {
+            for _ in 0..<(ac.replacement.count + 1) { proxy.deleteBackward() }
+            proxy.insertText(ac.original)
+            lastAutocorrect = nil
+            feedback()
+            return
+        }
+        lastAutocorrect = nil
+        proxy.deleteBackward()
         feedback()
-        undoOrDelete()
         deleteStart = Date()
         deleteTimer?.invalidate()
-        deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.42, repeats: false) { [weak self] _ in
-            self?.deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+        deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+            self?.deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
-                if Date().timeIntervalSince(self.deleteStart) > 1.8 { self.deleteWord() } else { self.proxy.deleteBackward() }
+                if Date().timeIntervalSince(self.deleteStart) > 1.6 { self.deleteWord() } else { self.proxy.deleteBackward() }
             }
         }
-    }
-
-    private func undoOrDelete() {
-        proxy.deleteBackward()
-        scheduleSuggestions()
     }
 
     @objc private func deleteUp() {
@@ -454,6 +527,24 @@ final class KeyboardViewController: UIInputViewController {
         for _ in 0..<max(1, n) { proxy.deleteBackward() }
     }
 
+    /// Autocorrect obvious typos when space is pressed.
+    private func autocorrectCurrentWord() {
+        let word = currentWord()
+        guard word.count >= 3, !word.contains("'"), word.rangeOfCharacter(from: .decimalDigits) == nil else { return }
+        let vocab = store.vocabulary
+        guard engine.isMisspelled(word, vocabulary: vocab) else { return }
+        // Skip names mid-sentence (capitalised, not at sentence start)
+        let before = proxy.documentContextBeforeInput ?? ""
+        let pre = before.dropLast(word.count).trimmingCharacters(in: .whitespaces)
+        if word.first?.isUppercase == true, !(pre.isEmpty || pre.hasSuffix(".") || pre.hasSuffix("!") || pre.hasSuffix("?")) { return }
+        let guesses = engine.suggestions(for: word, vocabulary: vocab)
+        guard let g = guesses.first(where: { $0.lowercased().first == word.lowercased().first && abs($0.count - word.count) <= 2 && !$0.contains(" ") }) else { return }
+        let fixed = RX.matchCase(word, g)
+        for _ in 0..<word.count { proxy.deleteBackward() }
+        proxy.insertText(fixed)
+        lastAutocorrect = (word, fixed)
+    }
+
     @objc private func spaceTapped() {
         feedback()
         let before = proxy.documentContextBeforeInput ?? ""
@@ -466,12 +557,17 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         let now = Date()
-        if store.doubleSpacePeriod, now.timeIntervalSince(lastSpaceTap) < 0.35, before.hasSuffix(" "),
+        if store.doubleSpacePeriod, now.timeIntervalSince(lastSpaceTap) < 0.4, before.hasSuffix(" "),
            let prev = before.dropLast().last, prev.isLetter || prev.isNumber {
             proxy.deleteBackward()
             insert(". ")
             lastSpaceTap = .distantPast
+            lastAutocorrect = nil
         } else {
+            let keepAC = lastAutocorrect
+            lastAutocorrect = nil
+            if mode == .letters { autocorrectCurrentWord() }
+            _ = keepAC
             insert(" ")
             lastSpaceTap = now
         }
@@ -480,7 +576,6 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func spacePan(_ g: UIPanGestureRecognizer) {
-        // Space-bar cursor: slide to move the cursor.
         let t = g.translation(in: view).x
         g.setTranslation(.zero, in: view)
         panAccum += t
@@ -494,6 +589,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func returnTapped() {
         feedback()
+        lastAutocorrect = nil
         insert("\n")
         updateAutoShift()
     }
@@ -501,7 +597,11 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func numbersTapped() { feedback(); mode = .numbers; rebuildKeys() }
     @objc private func symbolsTapped() { feedback(); mode = .symbols; rebuildKeys() }
     @objc private func abcTapped() { feedback(); mode = .letters; rebuildKeys(); updateAutoShift() }
-    @objc private func emojiTapped() { feedback(); closePanel(); mode = .emoji; rebuildKeys() }
+    @objc private func emojiTapped() {
+        feedback(); closePanel()
+        mode = (mode == .emoji) ? .letters : .emoji
+        rebuildKeys()
+    }
 
     private func updateAutoShift() {
         guard store.autoCapitalize, mode == .letters, !capsLock else { return }
@@ -522,8 +622,9 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func accentLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began, let b = g.view as? KeyButton, case .char(let c) = b.kind, let list = KeyboardViewController.accents[c] else { return }
+        let up = shift || capsLock || ((proxy.documentContextBeforeInput ?? "").last.map { String($0) } == c.uppercased())
         dismissAccentPopup()
-        let up = shift || capsLock
+        accentBaseInserted = true
         let stack = UIStackView()
         stack.axis = .horizontal; stack.spacing = 2; stack.distribution = .fillEqually
         stack.backgroundColor = keyColor
@@ -549,8 +650,8 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private func accentChosen(_ b: KeyButton) {
         if case .char(let c) = b.kind {
+            if accentBaseInserted { proxy.deleteBackward() } // replace the base letter typed on touch-down
             insert(c)
-            if shift && !capsLock { shift = false; updateShiftLabels() }
         }
         dismissAccentPopup()
     }
@@ -559,7 +660,7 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: Emoji
 
-    static let emojiList: [String] = Array("😀😃😄😁😆😅😂🤣🥲😊😇🙂😉😌😍🥰😘😗😙😚😋😛😝😜🤪🤨🧐🤓😎🥳😏😒😞😔😟😕🙁😣😖😫😩🥺😢😭😤😠😡🤬🤯😳🥵🥶😱😨😰😥😓🤗🤔🤭🤫🤥😶😐😑😬🙄😯😦😧😮😲🥱😴🤤😪😵🤐🥴🤢🤮🤧😷🤒🤕🤑🤠😈👿💩🤡👻💀👽🤖🎃😺😸😹😻❤️🧡💛💚💙💜🖤🤍🤎💔❣️💕💞💓💗💖💘💝👍👎👊✊🤛🤜👏🙌👐🤲🤝🙏✌️🤞🤟🤘👌🤌👈👉👆👇☝️✋🤚🖐🖖👋🤙💪🦾🔥✨🌟⭐️💯✅❌⚡️🎉🎊🎁🎂🍾🥂🍻🍲🍛🍗🍕🍔🍟🌶🍌🍍⚽️🏀🎵🎶📱💻📞⏰💰💵💸🏠🚗✈️🌍🇳🇬🇺🇸🇬🇧").map(String.init)
+    static let emojiList: [String] = Array("😀😃😄😁😆😅😂🤣🥲😊😇🙂😉😌😍🥰😘😗😙😚😋😛😝😜🤪🤨🧐🤓😎🥳😏😒😞😔😟😕🙁😣😖😫😩🥺😢😭😤😠😡🤬🤯😳🥵🥶😱😨😰😥😓🤗🤔🤭🤫🤥😶😐😑😬🙄😯😦😧😮😲🥱😴🤤😪😵🤐🥴🤢🤮🤧😷🤒🤕🤑🤠😈👿💩🤡👻💀👽🤖🎃😺😸😹😻❤️🧡💛💚💙💜🖤🤍🤎💔❣️💕💞💓💗💖💘💝💋🌹👍👎👊✊🤛🤜👏🙌👐🤲🤝🙏✌️🤞🤟🤘👌🤌👈👉👆👇☝️✋🤚🖐🖖👋🤙💪🦾🔥✨🌟⭐️💯✅❌⚡️🎉🎊🎁🎂🍾🥂🍻🍲🍛🍗🍕🍔🍟🌶🍌🍍⚽️🏀🎵🎶📱💻📞⏰💰💵💸🏠🚗✈️🌍🇳🇬🇺🇸🇬🇧").map(String.init)
 
     private func buildEmojiPanel() {
         rows = []
@@ -572,7 +673,7 @@ final class KeyboardViewController: UIInputViewController {
         keyArea.addSubview(bottom)
         let abc = KeyButton(type: .custom); abc.kind = .abc; configure(abc)
         let space = KeyButton(type: .custom); space.kind = .char(" "); space.setTitle("space", for: .normal)
-        space.titleLabel?.font = .systemFont(ofSize: 15); space.addTarget(self, action: #selector(charTapped(_:)), for: .touchUpInside); styleKey(space)
+        space.titleLabel?.font = .systemFont(ofSize: 15); space.addTarget(self, action: #selector(charTapped(_:)), for: .touchDown); styleKey(space)
         let del = KeyButton(type: .custom); del.kind = .delete; configure(del)
         [abc, space, del].forEach { bottom.addArrangedSubview($0) }
         keyButtons = [abc, space, del]
@@ -586,7 +687,6 @@ final class KeyboardViewController: UIInputViewController {
             bottom.bottomAnchor.constraint(equalTo: keyArea.bottomAnchor, constant: -4),
             bottom.heightAnchor.constraint(equalToConstant: 40)
         ])
-        // Recently used first
         let recents = (store.defaults.stringArray(forKey: "recentEmoji") ?? [])
         let all = recents + KeyboardViewController.emojiList.filter { !recents.contains($0) }
         let perCol = 4
@@ -612,22 +712,23 @@ final class KeyboardViewController: UIInputViewController {
         store.defaults.set(Array(r.prefix(16)), forKey: "recentEmoji")
     }
 
-    // MARK: Suggestions toolbar
+    // MARK: Suggestions bar
 
     static let emojiFor: [String: String] = [
         "love": "❤️", "happy": "😊", "lol": "😂", "haha": "😂", "fire": "🔥", "ok": "👍", "okay": "👍", "thanks": "🙏",
         "thank": "🙏", "sad": "😢", "party": "🎉", "congrats": "🎉", "congratulations": "🎉", "food": "🍲", "jollof": "🍛",
         "money": "💰", "car": "🚗", "home": "🏠", "sleep": "😴", "cool": "😎", "wow": "😮", "yes": "✅", "no": "❌",
         "birthday": "🎂", "pray": "🙏", "music": "🎵", "phone": "📱", "call": "📞", "time": "⏰", "angry": "😡",
-        "kiss": "😘", "babe": "😍", "baby": "😍", "naija": "🇳🇬", "nigeria": "🇳🇬", "laugh": "😂", "cry": "😭", "strong": "💪"
+        "kiss": "😘", "babe": "😍", "baby": "😍", "naija": "🇳🇬", "nigeria": "🇳🇬", "laugh": "😂", "cry": "😭", "strong": "💪", "miss": "🥺"
     ]
 
     static let nextWords: [String: [String]] = [
-        "i": ["am", "will", "have"], "thank": ["you", "God"], "thanks": ["so", "for"], "how": ["are", "is", "far"],
+        "i": ["am", "will", "love"], "thank": ["you", "God"], "thanks": ["so", "for"], "how": ["are", "is", "far"],
         "see": ["you", "it"], "good": ["morning", "night", "evening"], "i'm": ["going", "on", "coming"], "you": ["are", "can", "know"],
         "are": ["you", "we"], "what": ["is", "are", "time"], "on": ["my", "the"], "let": ["me", "us"], "let's": ["go", "meet"],
-        "can": ["you", "I", "we"], "please": ["send", "call", "let"], "happy": ["birthday", "new", "for"], "good.": ["Thanks", "See"],
-        "will": ["be", "call", "send"], "send": ["me", "it"], "call": ["me", "you"], "in": ["the", "a"], "of": ["the", "my"]
+        "can": ["you", "I", "we"], "please": ["send", "call", "let"], "happy": ["birthday", "new", "for"],
+        "will": ["be", "call", "send"], "send": ["me", "it"], "call": ["me", "you"], "in": ["the", "a"], "of": ["the", "my"],
+        "love": ["you", "it"], "miss": ["you"], "my": ["love", "dear"]
     ]
 
     private func currentWord() -> String {
@@ -639,7 +740,7 @@ final class KeyboardViewController: UIInputViewController {
         suggestionWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.refreshToolbar() }
         suggestionWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: w)
     }
 
     private func chip(_ title: String, bold: Bool = false, color: UIColor? = nil, action: @escaping () -> Void) -> UIButton {
@@ -660,18 +761,32 @@ final class KeyboardViewController: UIInputViewController {
         let before = proxy.documentContextBeforeInput ?? ""
         let word = currentWord()
 
+        // Live voice status pill
+        switch liveStatus {
+        case .listening:
+            let pill = chip("🔴 Listening…  ■ Stop", bold: true, color: .systemRed) { [weak self] in self?.toggleLiveFromKeyboard() }
+            chipStack.addArrangedSubview(pill)
+            UIView.animate(withDuration: 0.7, delay: 0, options: [.autoreverse, .repeat, .allowUserInteraction], animations: { pill.alpha = 0.55 })
+        case .paused:
+            chipStack.addArrangedSubview(chip("⏸ Paused · tap Mic", bold: true, color: accent) { [weak self] in self?.toggleLiveFromKeyboard() })
+            chipStack.addArrangedSubview(chip("⏹ End mic", color: .systemGray) { [weak self] in
+                self?.bridge.sendCommand("stop"); self?.showToast("Mic turned off")
+            })
+        case .idle: break
+        }
         if let pending = store.pendingText {
             chipStack.addArrangedSubview(chip("📋 Paste dictation", bold: true, color: accent) { [weak self] in
                 self?.insert(pending); self?.store.clearPending(); self?.refreshToolbar()
             })
         }
-        if panel == .rewrite || panel == .snippets {
+        if panel != .none {
             chipStack.addArrangedSubview(chip("⌨️ Keys", bold: true) { [weak self] in self?.closePanel() })
         }
         if !word.isEmpty {
             let miss = engine.isMisspelled(word, vocabulary: vocab)
+            if !miss { chipStack.addArrangedSubview(chip("“\(word)”") { [weak self] in self?.replaceCurrentWord(with: word) }) }
             for s in engine.suggestions(for: word, vocabulary: vocab) {
-                chipStack.addArrangedSubview(chip(s, bold: miss, color: miss ? .systemRed : nil) { [weak self] in self?.replaceCurrentWord(with: s) })
+                chipStack.addArrangedSubview(chip(s, bold: miss, color: miss ? .systemBlue : nil) { [weak self] in self?.replaceCurrentWord(with: s) })
             }
             if let e = KeyboardViewController.emojiFor[word.lowercased()] {
                 chipStack.addArrangedSubview(chip(e) { [weak self] in self?.insert(" " + e) })
@@ -680,28 +795,24 @@ final class KeyboardViewController: UIInputViewController {
                   let next = KeyboardViewController.nextWords[last] {
             for n in next { chipStack.addArrangedSubview(chip(n) { [weak self] in self?.insert(n + " ") }) }
         }
-        // Grammar issue chip for the text so far (spelling handled by word chips).
         let sample = String(before.suffix(240))
-        if sample.count > 3 {
-            let issues = engine.check(sample, vocabulary: vocab, includePidgin: true, spelling: false)
-                .filter { $0.replacement != nil && $0.kind != .punctuation }
-            if let first = issues.first, let rep = first.replacement {
+        if sample.count > 3 && liveStatus != .listening {
+            let all = engine.check(sample, vocabulary: vocab, includePidgin: true, spelling: false).filter { $0.replacement != nil }
+            if let first = all.first(where: { $0.kind != .punctuation }), let rep = first.replacement {
                 let label = first.original.isEmpty ? "✓ add “\(rep)”" : "✓ \(first.original) → \(rep)"
                 chipStack.addArrangedSubview(chip(label, bold: true, color: .systemGreen) { [weak self] in
                     guard let self = self else { return }
                     self.replaceContext(before: sample, with: self.engine.apply(first, to: sample))
                 })
             }
-            let fixable = engine.check(sample, vocabulary: vocab, includePidgin: true, spelling: false).filter { $0.replacement != nil }
-            if fixable.count > 1 {
-                chipStack.addArrangedSubview(chip("Fix all (\(fixable.count))", bold: true, color: .systemGreen) { [weak self] in self?.fixAll() })
+            if all.count > 1 {
+                chipStack.addArrangedSubview(chip("Fix all (\(all.count))", bold: true, color: .systemGreen) { [weak self] in self?.fixAll() })
             }
         }
         if chipStack.arrangedSubviews.isEmpty {
-            chipStack.addArrangedSubview(chip("✨ Fix all") { [weak self] in self?.fixAll() })
-            chipStack.addArrangedSubview(chip("🎭 Tone") { [weak self] in self?.toggleRewritePanel() })
-            chipStack.addArrangedSubview(chip("⚡️ Snippets") { [weak self] in self?.toggleSnippets() })
-            chipStack.addArrangedSubview(chip("😀") { [weak self] in self?.emojiTapped() })
+            chipStack.addArrangedSubview(chip("🎙 Tap Mic to dictate", color: accent) { [weak self] in self?.micTapped() })
+            chipStack.addArrangedSubview(chip("⚡️ Snippets") { [weak self] in self?.openPanel(.snippets) })
+            chipStack.addArrangedSubview(chip("📋 Paste") { [weak self] in self?.pasteClipboard() })
         }
     }
 
@@ -713,7 +824,6 @@ final class KeyboardViewController: UIInputViewController {
         updateAutoShift()
     }
 
-    /// Replaces the text right before the cursor (the last before.count characters).
     private func replaceContext(before old: String, with new: String) {
         undoText = old
         for _ in 0..<old.count { proxy.deleteBackward() }
@@ -731,7 +841,6 @@ final class KeyboardViewController: UIInputViewController {
         if !a.isEmpty { proxy.adjustTextPosition(byCharacterOffset: a.count) }
         let old = b + a
         undoText = old
-        // Wait one run-loop so the cursor move lands before deleting.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self = self else { return }
             for _ in 0..<old.count { self.proxy.deleteBackward() }
@@ -750,13 +859,28 @@ final class KeyboardViewController: UIInputViewController {
         showToast("✨ Fixed spelling & grammar")
     }
 
-    // MARK: Mic -> host app
+    // MARK: Mic & live voice typing
 
     @objc private func micTapped() {
         feedback()
-        guard let url = URL(string: "voicewriteai://dictate") else { return }
-        if !hasFullAccess { showToast("Turn on Allow Full Access to dictate (Settings › Keyboards)") }
+        if let st = bridge.read(), st.heartbeatFresh {
+            // Warm session: toggle in the background without leaving this app.
+            toggleLiveFromKeyboard()
+            return
+        }
+        guard let url = URL(string: "voicewriteai://dictate?live=1") else { return }
+        if !hasFullAccess { showToast("Turn on Allow Full Access for VoiceWrite AI (Settings › Keyboards)") }
+        else { showToast("Opening mic… then tap ◀ top-left to come back and keep talking") }
         openURL(url)
+    }
+
+    private func toggleLiveFromKeyboard() {
+        guard let st = bridge.read(), st.heartbeatFresh else { micTapped(); return }
+        bridge.post(LiveBridge.toggleListening)
+        showToast(st.isListening ? "⏸ Paused" : "🎙 Listening — keep talking")
+        liveStatus = st.isListening ? .paused : .listening
+        styleMic()
+        refreshToolbar()
     }
 
     @discardableResult
@@ -772,34 +896,135 @@ final class KeyboardViewController: UIInputViewController {
             }
             responder = r.next
         }
+        // Older iOS fallback
+        let legacy = NSSelectorFromString("openURL:")
+        responder = self
+        while let r = responder {
+            if r is UIApplication, r.responds(to: legacy) { r.perform(legacy, with: url); return true }
+            responder = r.next
+        }
         extensionContext?.open(url, completionHandler: nil)
         return false
+    }
+
+    private func startLiveTimer() {
+        liveTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.pollLive() }
+        RunLoop.main.add(t, forMode: .common)
+        liveTimer = t
+    }
+
+    private func styleMic() {
+        let listening = liveStatus == .listening
+        micButton.backgroundColor = listening ? .systemRed : accent
+        micButton.setImage(UIImage(systemName: listening ? "stop.fill" : (liveStatus == .paused ? "mic.badge.plus" : "mic.fill")), for: .normal)
+        for b in keyButtons where b.kind == .mic { styleKey(b) }
+    }
+
+    private func separatorNeeded() -> String {
+        let before = proxy.documentContextBeforeInput ?? ""
+        guard let last = before.last else { return "" }
+        return (last == " " || last == "\n") ? "" : " "
+    }
+
+    /// Types \`target\` by changing only what differs from what we already typed.
+    private func applyLive(_ target: String) -> Bool {
+        let before = proxy.documentContextBeforeInput ?? ""
+        if !insertedLive.isEmpty {
+            let expected = before.count >= insertedLive.count ? insertedLive : String(insertedLive.suffix(before.count))
+            if before.isEmpty || !before.hasSuffix(expected) { return false } // user moved the cursor / edited
+        }
+        let old = Array(insertedLive), new = Array(target)
+        var i = 0
+        while i < old.count && i < new.count && old[i] == new[i] { i += 1 }
+        for _ in 0..<(old.count - i) { proxy.deleteBackward() }
+        if i < new.count { proxy.insertText(String(new[i...])) }
+        insertedLive = target
+        return true
+    }
+
+    private var liveSep = ""
+
+    private func pollLive() {
+        guard let st = bridge.read() else {
+            clipboardFallback()
+            if liveStatus != .idle { liveStatus = .idle; styleMic(); refreshToolbar() }
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        var typed = false
+        for f in st.finals.sorted(by: { $0.id < $1.id }) where f.id > lastConsumed {
+            defer { lastConsumed = f.id }
+            if now - f.ts > 300 || f.id == liveAbandoned { continue }
+            if f.id == liveUtterance && !insertedLive.isEmpty {
+                if !applyLive(liveSep + f.text) { proxy.insertText(separatorNeeded() + f.text) }
+            } else {
+                proxy.insertText(separatorNeeded() + f.text)
+            }
+            liveUtterance = 0; insertedLive = ""
+            typed = true
+        }
+        if st.isListening, st.heartbeatFresh, st.utteranceId > lastConsumed, st.utteranceId != liveAbandoned,
+           !st.partial.trimmingCharacters(in: .whitespaces).isEmpty {
+            if liveUtterance != st.utteranceId {
+                liveUtterance = st.utteranceId
+                insertedLive = ""
+                liveSep = separatorNeeded()
+            }
+            if applyLive(liveSep + st.partial) { typed = true } else { liveAbandoned = st.utteranceId; insertedLive = "" }
+        }
+        let newStatus: LiveStatus = !st.heartbeatFresh ? .idle : (st.isListening ? .listening : .paused)
+        if newStatus != liveStatus {
+            liveStatus = newStatus
+            styleMic()
+            refreshToolbar()
+        } else if typed && liveStatus != .listening {
+            scheduleSuggestions()
+        }
+        if typed { updateAutoShift() }
+    }
+
+    /// If the signer stripped the App Group, the app mirrors finished sentences to the clipboard with a marker.
+    private func clipboardFallback() {
+        guard !bridge.available, hasFullAccess else { return }
+        let pb = UIPasteboard.general
+        let cc = pb.changeCount
+        guard cc != lastPasteChange else { return }
+        lastPasteChange = cc
+        guard pb.contains(pasteboardTypes: [LiveBridge.pasteMarker]),
+              let d = pb.data(forPasteboardType: LiveBridge.pasteMarker),
+              let ts = Double(String(decoding: d, as: UTF8.self)),
+              Date().timeIntervalSince1970 - ts < 300,
+              let text = pb.string, !text.isEmpty else { return }
+        proxy.insertText(separatorNeeded() + text)
     }
 
     private func checkPendingDictation() {
         guard let text = store.pendingText else { return }
         if store.autoInsert && store.pendingIsFresh {
-            let before = proxy.documentContextBeforeInput ?? ""
-            let sep = (before.isEmpty || before.hasSuffix(" ") || before.hasSuffix("\n")) ? "" : " "
-            proxy.insertText(sep + text)
+            proxy.insertText(separatorNeeded() + text)
             store.clearPending()
             showToast("🎙️ Dictation inserted")
         }
     }
 
-    // MARK: Panels
+    // MARK: Panels (Reply / Improve / Tones / Snippets)
 
-    @objc private func toggleRewritePanel() {
-        feedback()
-        if panel == .rewrite { closePanel(); return }
-        panel = .rewrite
-        buildRewritePanel()
-    }
+    @objc private func replyTapped() { feedback(); openPanel(.reply) }
+    @objc private func improveTapped() { feedback(); openPanel(.improve) }
+    @objc private func tonesTapped() { feedback(); openPanel(.tones) }
 
-    private func toggleSnippets() {
-        if panel == .snippets { closePanel(); return }
-        panel = .snippets
-        buildSnippetsPanel()
+    private func openPanel(_ p: Panel) {
+        if panel == p { closePanel(); return }
+        if mode == .emoji { mode = .letters; rebuildKeys() }
+        panel = p
+        switch p {
+        case .reply: buildReplyPanel()
+        case .improve: buildStylePanel(title: "✨ Improve what you typed or dictated", styles: RewriteStyle.improveOptions)
+        case .tones: buildStylePanel(title: "🎭 Change the tone", styles: RewriteStyle.tones)
+        case .snippets: buildSnippetsPanel()
+        case .none: closePanel()
+        }
     }
 
     private func closePanel() {
@@ -818,59 +1043,137 @@ final class KeyboardViewController: UIInputViewController {
         b.setTitleColor(textColor, for: .normal)
         b.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         b.titleLabel?.adjustsFontSizeToFitWidth = true
+        b.titleLabel?.minimumScaleFactor = 0.7
         b.backgroundColor = keyColor
         b.layer.cornerRadius = 10
         b.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return b
     }
 
+    /// A scrolling vertical panel; returns the content stack.
     private func preparePanel() -> UIStackView {
         panelArea.subviews.forEach { $0.removeFromSuperview() }
         panelArea.isHidden = false
         keyArea.isHidden = true
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.alwaysBounceVertical = true
+        panelArea.addSubview(scroll)
         let v = UIStackView()
-        v.axis = .vertical; v.spacing = 6; v.distribution = .fillEqually
+        v.axis = .vertical; v.spacing = 6
         v.translatesAutoresizingMaskIntoConstraints = false
-        panelArea.addSubview(v)
+        scroll.addSubview(v)
         NSLayoutConstraint.activate([
-            v.topAnchor.constraint(equalTo: panelArea.topAnchor, constant: 6),
-            v.leadingAnchor.constraint(equalTo: panelArea.leadingAnchor, constant: 6),
-            v.trailingAnchor.constraint(equalTo: panelArea.trailingAnchor, constant: -6),
-            v.bottomAnchor.constraint(equalTo: panelArea.bottomAnchor, constant: -6)
+            scroll.topAnchor.constraint(equalTo: panelArea.topAnchor, constant: 4),
+            scroll.leadingAnchor.constraint(equalTo: panelArea.leadingAnchor, constant: 6),
+            scroll.trailingAnchor.constraint(equalTo: panelArea.trailingAnchor, constant: -6),
+            scroll.bottomAnchor.constraint(equalTo: panelArea.bottomAnchor, constant: -4),
+            v.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            v.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            v.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
+            v.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor)
         ])
         refreshToolbar()
         return v
     }
 
-    private func hRow(_ views: [UIView]) -> UIStackView {
+    private func hRow(_ views: [UIView], height: CGFloat = 40) -> UIStackView {
         let h = UIStackView(arrangedSubviews: views)
         h.axis = .horizontal; h.spacing = 6; h.distribution = .fillEqually
+        h.heightAnchor.constraint(equalToConstant: height).isActive = true
         return h
     }
 
-    private func buildRewritePanel() {
+    private func label(_ text: String) -> UILabel {
+        let l = UILabel()
+        l.font = .systemFont(ofSize: 13, weight: .medium)
+        l.textColor = textColor
+        l.textAlignment = .center
+        l.numberOfLines = 2
+        l.text = text
+        return l
+    }
+
+    private func buildStylePanel(title: String, styles: [RewriteStyle]) {
         let v = preparePanel()
         let (b, a) = fullText()
         let text = proxy.selectedText ?? (b + a)
+        let engineMode = (store.aiConfigured && hasFullAccess) ? "AI booster" : "on-device"
         let tone = engine.detectTone(text)
-        let header = UILabel()
-        header.font = .systemFont(ofSize: 13, weight: .medium)
-        header.textColor = textColor
-        header.textAlignment = .center
-        header.numberOfLines = 2
-        let mode = (store.aiConfigured && hasFullAccess) ? "AI booster on" : "on-device"
-        header.text = text.isEmpty ? "Type or select text, then pick a rewrite (\(mode))" : "\(tone.summary) · \(mode)"
-        v.addArrangedSubview(header)
-        let styles = RewriteStyle.allCases
-        var buttons: [UIButton] = styles.map { st in panelButton(st.rawValue, icon: st.icon) { [weak self] in self?.runRewrite(st) } }
+        v.addArrangedSubview(label(text.isEmpty ? "\(title) · type or dictate first (\(engineMode))" : "\(title) · \(tone.summary) · \(engineMode)"))
+        var buttons: [UIView] = styles.map { st in panelButton(st.rawValue, icon: st.icon) { [weak self] in self?.runRewrite(st) } }
         buttons.append(panelButton("Undo", icon: "arrow.uturn.backward", tint: .systemOrange) { [weak self] in self?.undoRewrite() })
-        buttons.append(panelButton("Snippets", icon: "text.badge.plus", tint: .systemTeal) { [weak self] in self?.toggleSnippets() })
-        buttons.append(panelButton("Paste", icon: "doc.on.clipboard", tint: .systemGray) { [weak self] in self?.pasteClipboard() })
-        buttons.append(panelButton("Keys", icon: "keyboard", tint: .systemGray) { [weak self] in self?.closePanel() })
+        if buttons.count % 2 == 1 { buttons.append(panelButton("Keys", icon: "keyboard", tint: .systemGray) { [weak self] in self?.closePanel() }) }
         var i = 0
         while i < buttons.count {
-            v.addArrangedSubview(hRow(Array(buttons[i..<min(i + 3, buttons.count)])))
-            i += 3
+            v.addArrangedSubview(hRow(Array(buttons[i..<min(i + 2, buttons.count)])))
+            i += 2
+        }
+    }
+
+    private func replyContext() -> String {
+        let (b, a) = fullText()
+        let field = (b + a).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !field.isEmpty { return field }
+        if hasFullAccess, UIPasteboard.general.hasStrings, let clip = UIPasteboard.general.string { return clip }
+        return ""
+    }
+
+    private func insertReply(_ r: String) {
+        proxy.insertText(separatorNeeded() + r)
+        feedback()
+        store.addHistory(HistoryItem(kind: "Smart reply", original: "", result: r))
+        closePanel()
+    }
+
+    private func buildReplyPanel() {
+        let v = preparePanel()
+        // Category chips
+        let cats = UIScrollView()
+        cats.showsHorizontalScrollIndicator = false
+        let catStack = UIStackView()
+        catStack.axis = .horizontal; catStack.spacing = 6
+        catStack.translatesAutoresizingMaskIntoConstraints = false
+        cats.addSubview(catStack)
+        NSLayoutConstraint.activate([
+            catStack.leadingAnchor.constraint(equalTo: cats.contentLayoutGuide.leadingAnchor),
+            catStack.trailingAnchor.constraint(equalTo: cats.contentLayoutGuide.trailingAnchor),
+            catStack.topAnchor.constraint(equalTo: cats.contentLayoutGuide.topAnchor),
+            catStack.bottomAnchor.constraint(equalTo: cats.contentLayoutGuide.bottomAnchor),
+            catStack.heightAnchor.constraint(equalTo: cats.frameLayoutGuide.heightAnchor)
+        ])
+        cats.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        let names = ["For this message"] + SmartReplies.categories.map { $0.emoji + " " + $0.name }
+        for (i, n) in names.enumerated() {
+            catStack.addArrangedSubview(chip(n, bold: i == replyCategory, color: i == replyCategory ? accent : nil) { [weak self] in
+                self?.replyCategory = i
+                self?.panel = .none
+                self?.openPanel(.reply)
+            })
+        }
+        v.addArrangedSubview(cats)
+        var replies: [String]
+        if replyCategory == 0 {
+            let ctx = replyContext()
+            replies = ctx.isEmpty ? ["Copy the message you want to reply to, then come back here."] : SmartReplies.contextual(to: ctx)
+            if !ctx.isEmpty {
+                let ai = (store.aiConfigured && hasFullAccess)
+                let gen = panelButton(ai ? "Write a reply with AI" : "Write a reply", icon: "sparkles") { [weak self] in self?.runRewrite(.reply) }
+                gen.heightAnchor.constraint(equalToConstant: 40).isActive = true
+                v.addArrangedSubview(gen)
+            }
+        } else {
+            replies = SmartReplies.categories[replyCategory - 1].replies
+        }
+        for r in replies {
+            let b = panelButton(r, icon: nil)
+            b.titleLabel?.numberOfLines = 2
+            b.titleLabel?.font = .systemFont(ofSize: 14)
+            b.contentHorizontalAlignment = .leading
+            b.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            b.heightAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
+            if !r.hasPrefix("Copy the message") { b.addAction(UIAction { [weak self] _ in self?.insertReply(r) }, for: .touchUpInside) }
+            v.addArrangedSubview(b)
         }
     }
 
@@ -879,20 +1182,19 @@ final class KeyboardViewController: UIInputViewController {
         let selected = proxy.selectedText
         let (b, a) = fullText()
         var source = selected ?? (b + a)
-        if style == .reply, hasFullAccess, source.trimmingCharacters(in: .whitespaces).isEmpty,
-           let clip = UIPasteboard.general.string { source = clip }
+        if style == .reply { source = replyContext() }
         guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showToast(style == .reply ? "Copy the message you want to reply to first" : "Type or select some text first")
+            showToast(style == .reply ? "Copy the message you want to reply to first" : "Type or dictate some text first")
             return
         }
         let useAI = store.aiConfigured && hasFullAccess
-        showToast(useAI ? "✨ Rewriting with AI…" : "✨ Rewriting…")
+        showToast(useAI ? "✨ Working with AI…" : "✨ Working…")
         let apply: (String) -> Void = { [weak self] result in
             guard let self = self else { return }
             if style == .reply {
                 self.undoText = nil
-                let sep = (b + a).isEmpty ? "" : "\n"
-                self.proxy.insertText(sep + result)
+                let field = (b + a).trimmingCharacters(in: .whitespacesAndNewlines)
+                if field.isEmpty { self.proxy.insertText(result) } else { self.proxy.insertText(self.separatorNeeded() + result) }
             } else if selected != nil {
                 self.undoText = source
                 self.proxy.insertText(result)
@@ -922,28 +1224,13 @@ final class KeyboardViewController: UIInputViewController {
     private func pasteClipboard() {
         guard hasFullAccess else { showToast("Paste needs Allow Full Access"); return }
         if let s = UIPasteboard.general.string { insert(s) } else { showToast("Clipboard is empty") }
-        closePanel()
+        if panel != .none { closePanel() }
     }
 
     private func buildSnippetsPanel() {
         let v = preparePanel()
-        v.distribution = .fill
-        let scroll = UIScrollView()
-        let list = UIStackView()
-        list.axis = .vertical; list.spacing = 6
-        list.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(list)
-        NSLayoutConstraint.activate([
-            list.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            list.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            list.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
-            list.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor)
-        ])
         let snippets = store.snippets
-        if snippets.isEmpty {
-            let l = UILabel(); l.text = "Add snippets in the VoiceWrite AI app › Dictionary"; l.textColor = textColor; l.textAlignment = .center
-            list.addArrangedSubview(l)
-        }
+        if snippets.isEmpty { v.addArrangedSubview(label("Add snippets in the VoiceWrite AI app › Dictionary")) }
         for sn in snippets {
             let title = sn.trigger + "  →  " + sn.expansion.replacingOccurrences(of: "\n", with: " ")
             let b = panelButton(title, icon: "text.insert") { [weak self] in
@@ -953,12 +1240,9 @@ final class KeyboardViewController: UIInputViewController {
             b.contentHorizontalAlignment = .leading
             b.contentEdgeInsets = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
             b.heightAnchor.constraint(equalToConstant: 40).isActive = true
-            list.addArrangedSubview(b)
+            v.addArrangedSubview(b)
         }
-        v.addArrangedSubview(scroll)
-        let back = hRow([panelButton("Paste", icon: "doc.on.clipboard", tint: .systemGray) { [weak self] in self?.pasteClipboard() },
-                         panelButton("Keys", icon: "keyboard", tint: .systemGray) { [weak self] in self?.closePanel() }])
-        back.heightAnchor.constraint(equalToConstant: 40).isActive = true
-        v.addArrangedSubview(back)
+        v.addArrangedSubview(hRow([panelButton("Paste", icon: "doc.on.clipboard", tint: .systemGray) { [weak self] in self?.pasteClipboard() },
+                                   panelButton("Keys", icon: "keyboard", tint: .systemGray) { [weak self] in self?.closePanel() }]))
     }
 }
