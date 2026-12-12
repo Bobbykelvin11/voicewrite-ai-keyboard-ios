@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
 struct VoiceWriteAIApp: App {
     @StateObject private var state = AppState()
     @StateObject private var dictation = DictationManager()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -18,6 +19,9 @@ struct VoiceWriteAIApp: App {
                 .environmentObject(state)
                 .environmentObject(dictation)
                 .tint(Brand.accent)
+                .onChange(of: scenePhase) { phase in
+                    if phase == .active { LocalVoiceServer.shared.start() }
+                }
                 .onOpenURL { url in
                     guard url.scheme == "voicewriteai" else { return }
                     switch url.host {

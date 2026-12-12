@@ -762,16 +762,19 @@ final class KeyboardViewController: UIInputViewController {
         let word = currentWord()
 
         // Live voice status pill
+        if !hasFullAccess {
+            chipStack.addArrangedSubview(chip("⚠️ Turn on Allow Full Access in iPhone Settings", bold: true, color: .systemOrange) { [weak self] in
+                self?.showToast("Settings › General › Keyboard › Keyboards › VoiceWrite AI › Allow Full Access")
+            })
+        }
         switch liveStatus {
         case .listening:
-            let pill = chip("🔴 Listening…  ■ Stop", bold: true, color: .systemRed) { [weak self] in self?.toggleLiveFromKeyboard() }
+            let pill = chip("🔴 Listening… (Tap to stop)", bold: true, color: .systemRed) { [weak self] in self?.micTapped() }
             chipStack.addArrangedSubview(pill)
             UIView.animate(withDuration: 0.7, delay: 0, options: [.autoreverse, .repeat, .allowUserInteraction], animations: { pill.alpha = 0.55 })
         case .paused:
-            chipStack.addArrangedSubview(chip("⏸ Paused · tap Mic", bold: true, color: accent) { [weak self] in self?.toggleLiveFromKeyboard() })
-            chipStack.addArrangedSubview(chip("⏹ End mic", color: .systemGray) { [weak self] in
-                self?.bridge.sendCommand("stop"); self?.showToast("Mic turned off")
-            })
+            chipStack.addArrangedSubview(chip("🟢 Mic Ready — tap to talk", bold: true, color: .systemGreen) { [weak self] in self?.micTapped() })
+            chipStack.addArrangedSubview(chip("⏹ End mic", color: .systemGray) { [weak self] in self?.endBackgroundMic() })
         case .idle: break
         }
         if let pending = store.pendingText {
@@ -861,26 +864,97 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: Mic & live voice typing
 
+    private static let serverBase = "http://127.0.0.1:47821"
+    private lazy var localSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 0.6
+        c.timeoutIntervalForResource = 1.0
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: c)
+    }()
+    private var serverState: LiveState?
+    private var serverStateAt = Date.distantPast
+    private var statusInFlight = false
+    private var lastStatusRequest = Date.distantPast
+
+    /// Calls the background mic server in the VoiceWrite AI app over localhost. Completion runs on main.
+    private func local(_ method: String, _ path: String, timeout: TimeInterval = 0.45, _ done: @escaping ([String: Any]?) -> Void) {
+        guard let url = URL(string: KeyboardViewController.serverBase + path) else { done(nil); return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = method
+        localSession.dataTask(with: req) { data, _, _ in
+            let j = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async { done(j) }
+        }.resume()
+    }
+
+    private func liveState(from j: [String: Any]) -> LiveState {
+        var s = LiveState()
+        s.sessionAlive = (j["warm"] as? Bool) ?? false
+        s.isListening = (j["listening"] as? Bool) ?? false
+        s.utteranceId = Int64((j["utteranceId"] as? String) ?? "") ?? 0
+        s.partial = (j["partial"] as? String) ?? ""
+        s.heartbeat = (j["heartbeat"] as? Double) ?? Date().timeIntervalSince1970
+        if let fin = j["finalized"] as? [[String: Any]] {
+            s.finals = fin.compactMap { d in
+                guard let id = Int64((d["id"] as? String) ?? ""), let t = d["text"] as? String else { return nil }
+                return LiveFinal(id: id, text: t, ts: (d["ts"] as? Double) ?? Date().timeIntervalSince1970)
+            }
+        }
+        return s
+    }
+
+    private var serverFresh: Bool { serverState != nil && Date().timeIntervalSince(serverStateAt) < 2.5 }
+
     @objc private func micTapped() {
         feedback()
-        if let st = bridge.read(), st.heartbeatFresh {
-            // Warm session: toggle in the background without leaving this app.
-            toggleLiveFromKeyboard()
-            return
+        if !hasFullAccess {
+            showToast("Turn on Allow Full Access: Settings › General › Keyboard › Keyboards › VoiceWrite AI")
         }
+        // 1) Localhost bridge: toggle the background mic without leaving this app.
+        local("POST", "/toggle", timeout: 0.8) { [weak self] j in
+            guard let self = self else { return }
+            if let j = j {
+                let st = self.liveState(from: j)
+                self.serverState = st; self.serverStateAt = Date()
+                if st.isListening {
+                    self.showToast("🔴 Listening — talk, it types right here")
+                    self.setLiveStatus(.listening)
+                } else if st.sessionAlive {
+                    self.showToast("⏸ Mic paused — tap Mic to continue")
+                    self.setLiveStatus(.paused)
+                } else {
+                    self.wakeHostApp() // server answered but could not start the mic from the background
+                }
+                return
+            }
+            // 2) App Group bridge (if the signer kept it).
+            if let st = self.bridge.read(), st.heartbeatFresh {
+                self.bridge.post(LiveBridge.toggleListening)
+                self.showToast(st.isListening ? "⏸ Paused" : "🎙 Listening — keep talking")
+                self.setLiveStatus(st.isListening ? .paused : .listening)
+                return
+            }
+            // 3) No background mic yet: open the app once to switch it on.
+            self.wakeHostApp()
+        }
+    }
+
+    private func wakeHostApp() {
         guard let url = URL(string: "voicewriteai://dictate?live=1") else { return }
-        if !hasFullAccess { showToast("Turn on Allow Full Access for VoiceWrite AI (Settings › Keyboards)") }
-        else { showToast("Opening mic… then tap ◀ top-left to come back and keep talking") }
+        showToast("Turning the mic on… then tap ◀ at top-left to come back")
         openURL(url)
     }
 
-    private func toggleLiveFromKeyboard() {
-        guard let st = bridge.read(), st.heartbeatFresh else { micTapped(); return }
-        bridge.post(LiveBridge.toggleListening)
-        showToast(st.isListening ? "⏸ Paused" : "🎙 Listening — keep talking")
-        liveStatus = st.isListening ? .paused : .listening
-        styleMic()
-        refreshToolbar()
+    private func toggleLiveFromKeyboard() { micTapped() }
+
+    private func endBackgroundMic() {
+        local("POST", "/end") { [weak self] j in
+            if j == nil { self?.bridge.sendCommand("stop") }
+            self?.setLiveStatus(.idle)
+            self?.showToast("Background mic turned off")
+        }
     }
 
     @discardableResult
@@ -896,7 +970,6 @@ final class KeyboardViewController: UIInputViewController {
             }
             responder = r.next
         }
-        // Older iOS fallback
         let legacy = NSSelectorFromString("openURL:")
         responder = self
         while let r = responder {
@@ -909,15 +982,43 @@ final class KeyboardViewController: UIInputViewController {
 
     private func startLiveTimer() {
         liveTimer?.invalidate()
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.pollLive() }
+        lastStatusRequest = .distantPast
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.liveTick() }
         RunLoop.main.add(t, forMode: .common)
         liveTimer = t
+        liveTick()
+    }
+
+    /// Poll localhost every 0.25 s while listening (1 s when idle); App Group file as backup.
+    private func liveTick() {
+        let interval: TimeInterval = liveStatus == .listening ? 0.25 : 1.0
+        if hasFullAccess, !statusInFlight, Date().timeIntervalSince(lastStatusRequest) >= interval {
+            statusInFlight = true
+            lastStatusRequest = Date()
+            local("GET", "/status", timeout: 0.4) { [weak self] j in
+                guard let self = self else { return }
+                self.statusInFlight = false
+                if let j = j {
+                    let st = self.liveState(from: j)
+                    self.serverState = st; self.serverStateAt = Date()
+                    self.processLive(st, fromServer: true)
+                }
+            }
+        }
+        if !serverFresh { pollLive() }
+    }
+
+    private func setLiveStatus(_ s: LiveStatus) {
+        guard s != liveStatus else { return }
+        liveStatus = s
+        styleMic()
+        refreshToolbar()
     }
 
     private func styleMic() {
         let listening = liveStatus == .listening
-        micButton.backgroundColor = listening ? .systemRed : accent
-        micButton.setImage(UIImage(systemName: listening ? "stop.fill" : (liveStatus == .paused ? "mic.badge.plus" : "mic.fill")), for: .normal)
+        micButton.backgroundColor = listening ? .systemRed : (liveStatus == .paused ? .systemGreen : accent)
+        micButton.setImage(UIImage(systemName: listening ? "stop.fill" : "mic.fill"), for: .normal)
         for b in keyButtons where b.kind == .mic { styleKey(b) }
     }
 
@@ -927,12 +1028,12 @@ final class KeyboardViewController: UIInputViewController {
         return (last == " " || last == "\n") ? "" : " "
     }
 
-    /// Types \`target\` by changing only what differs from what we already typed.
+    /// Types target by changing only what differs from what we already typed.
     private func applyLive(_ target: String) -> Bool {
         let before = proxy.documentContextBeforeInput ?? ""
         if !insertedLive.isEmpty {
             let expected = before.count >= insertedLive.count ? insertedLive : String(insertedLive.suffix(before.count))
-            if before.isEmpty || !before.hasSuffix(expected) { return false } // user moved the cursor / edited
+            if before.isEmpty || !before.hasSuffix(expected) { return false }
         }
         let old = Array(insertedLive), new = Array(target)
         var i = 0
@@ -945,16 +1046,24 @@ final class KeyboardViewController: UIInputViewController {
 
     private var liveSep = ""
 
+    /// App Group path (Darwin notification / file).
     private func pollLive() {
         guard let st = bridge.read() else {
             clipboardFallback()
-            if liveStatus != .idle { liveStatus = .idle; styleMic(); refreshToolbar() }
+            if !serverFresh && liveStatus != .idle { setLiveStatus(.idle) }
             return
         }
+        processLive(st, fromServer: false)
+    }
+
+    private func processLive(_ st: LiveState, fromServer: Bool) {
         let now = Date().timeIntervalSince1970
         var typed = false
-        for f in st.finals.sorted(by: { $0.id < $1.id }) where f.id > lastConsumed {
-            defer { lastConsumed = f.id }
+        var acked: Int64 = 0
+        for f in st.finals.sorted(by: { $0.id < $1.id }) {
+            if f.id <= lastConsumed { acked = max(acked, f.id); continue }
+            lastConsumed = f.id
+            acked = max(acked, f.id)
             if now - f.ts > 300 || f.id == liveAbandoned { continue }
             if f.id == liveUtterance && !insertedLive.isEmpty {
                 if !applyLive(liveSep + f.text) { proxy.insertText(separatorNeeded() + f.text) }
@@ -964,6 +1073,7 @@ final class KeyboardViewController: UIInputViewController {
             liveUtterance = 0; insertedLive = ""
             typed = true
         }
+        if fromServer && acked > 0 { local("POST", "/ack?id=\(acked)") { _ in } }
         if st.isListening, st.heartbeatFresh, st.utteranceId > lastConsumed, st.utteranceId != liveAbandoned,
            !st.partial.trimmingCharacters(in: .whitespaces).isEmpty {
             if liveUtterance != st.utteranceId {
@@ -973,20 +1083,15 @@ final class KeyboardViewController: UIInputViewController {
             }
             if applyLive(liveSep + st.partial) { typed = true } else { liveAbandoned = st.utteranceId; insertedLive = "" }
         }
-        let newStatus: LiveStatus = !st.heartbeatFresh ? .idle : (st.isListening ? .listening : .paused)
-        if newStatus != liveStatus {
-            liveStatus = newStatus
-            styleMic()
-            refreshToolbar()
-        } else if typed && liveStatus != .listening {
-            scheduleSuggestions()
-        }
+        let newStatus: LiveStatus = !st.heartbeatFresh ? .idle : (st.isListening ? .listening : (st.sessionAlive ? .paused : .idle))
+        if newStatus != liveStatus { setLiveStatus(newStatus) }
+        else if typed && liveStatus != .listening { scheduleSuggestions() }
         if typed { updateAutoShift() }
     }
 
     /// If the signer stripped the App Group, the app mirrors finished sentences to the clipboard with a marker.
     private func clipboardFallback() {
-        guard !bridge.available, hasFullAccess else { return }
+        guard !bridge.available, !serverFresh, hasFullAccess else { return }
         let pb = UIPasteboard.general
         let cc = pb.changeCount
         guard cc != lastPasteChange else { return }

@@ -171,10 +171,15 @@ struct DictateView: View {
                 Text(dm.isPaused ? "Mic is PAUSED" : "Mic is LIVE").font(.headline)
                 Spacer()
                 Button(dm.isPaused ? "Resume" : "Pause") { dm.toggleLive() }.buttonStyle(.bordered)
-                Button("Stop") { dm.stop() }.buttonStyle(.borderedProminent).tint(.red)
             }
-            Text("Mic is LIVE — tap the top-left Back button to return to your app and keep talking. Your words will type straight into the keyboard.")
-                .font(.subheadline)
+            Text("Mic is ON — tap ◀ WhatsApp (or your app) at top-left. From now on, tapping Mic stays right inside WhatsApp!")
+                .font(.subheadline.weight(.semibold))
+            Text("Your words type straight into the keyboard as you talk. The background mic stays ready for 15 minutes of no use.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button(role: .destructive) { dm.stop() } label: {
+                Label("End Background Session", systemImage: "stop.circle.fill").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).tint(.red)
             if !dm.livePartial.isEmpty {
                 Text(dm.livePartial).font(.callout).foregroundColor(.secondary).lineLimit(3)
             } else if !dm.lastFinal.isEmpty {

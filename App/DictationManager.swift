@@ -56,6 +56,63 @@ final class DictationManager: ObservableObject {
         bridge.observe(LiveBridge.toggleListening) { [weak self] in self?.toggleLive() }
         bridge.observe(LiveBridge.command) { [weak self] in self?.handleCommand() }
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        LocalVoiceServer.shared.route = { [weak self] method, path, query in
+            self?.handleLocal(method, path, query) ?? ["ok": false, "alive": true]
+        }
+        LocalVoiceServer.shared.start()
+    }
+
+    // MARK: Localhost bridge (works even when the signer stripped the App Group)
+
+    func handleLocal(_ method: String, _ path: String, _ q: [String: String]) -> [String: Any] {
+        switch path {
+        case "/status", "/":
+            break
+        case "/start", "/resume":
+            startFromKeyboard()
+        case "/stop", "/pause":
+            pause()
+        case "/toggle":
+            if isRecording && !isPaused { pause() } else { startFromKeyboard() }
+        case "/end":
+            stop()
+        case "/ack":
+            if let id = Int64(q["id"] ?? "") {
+                finals.removeAll { $0.id <= id }
+                writeLive()
+            }
+        default:
+            return ["ok": false, "alive": true, "error": "unknown endpoint"]
+        }
+        return statusDict()
+    }
+
+    private func startFromKeyboard() {
+        lastSpeech = Date()
+        if isRecording {
+            if !liveToKeyboard { liveToKeyboard = true }
+            if isPaused { resume() } else { writeLive() }
+            return
+        }
+        // Cold start from the background only works if permissions were already granted.
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return }
+        begin(live: true)
+    }
+
+    func statusDict() -> [String: Any] {
+        [
+            "ok": true,
+            "alive": true,
+            "warm": isRecording,
+            "listening": isRecording && !isPaused,
+            "utteranceId": String(utterance),
+            "partial": partial,
+            "finalized": finals.map { ["id": String($0.id), "text": $0.text, "ts": $0.ts] as [String: Any] },
+            "heartbeat": Date().timeIntervalSince1970,
+            "appGroup": bridge.available,
+            "locale": SharedStore.shared.localeID,
+            "error": errorMessage ?? ""
+        ]
     }
 
     // MARK: Permissions
@@ -109,6 +166,8 @@ final class DictationManager: ObservableObject {
         guard isRecording, isPaused else { return }
         isPaused = false
         lastSpeech = Date()
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if !engine.isRunning { _ = installTapAndStart() }
         startTask()
         status = "Listening… (\(SharedStore.shared.localeID))"
         writeLive()
@@ -276,6 +335,8 @@ final class DictationManager: ObservableObject {
         }
         // Save battery: pause after 3 minutes of silence (session stays warm for the keyboard).
         if !isPaused, Date().timeIntervalSince(lastSpeech) > 180 { pause() }
+        // End the background session after 15 minutes with no use.
+        if isPaused, Date().timeIntervalSince(lastSpeech) > 900 { stop(); status = "Background mic ended after 15 minutes idle" }
         if tickCount % 4 == 0 { writeLive() } // heartbeat every second
     }
 
