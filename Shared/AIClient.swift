@@ -15,7 +15,7 @@ public enum AIClient {
         ("LM Studio on your Wi-Fi", "http://192.168.1.10:1234/v1", "local-model")
     ]
 
-    static let systemPrompt = """
+    public static let systemPrompt = """
     You are VoiceWrite AI, a writing assistant inside a keyboard. The user often speaks Nigerian English or Nigerian Pidgin. \
     Always answer in clean, natural, proper English unless told otherwise. Output ONLY the final text, with no quotes, labels or explanations.
     """

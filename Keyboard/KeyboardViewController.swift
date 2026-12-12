@@ -945,11 +945,14 @@ final class KeyboardViewController: UIInputViewController {
             list.addArrangedSubview(l)
         }
         for sn in snippets {
-            let b = panelButton("\(sn.trigger)  →  \(sn.expansion.replacingOccurrences(of: "\n", with: " "))", icon: "text.insert")
+            let title = sn.trigger + "  →  " + sn.expansion.replacingOccurrences(of: "\n", with: " ")
+            let b = panelButton(title, icon: "text.insert") { [weak self] in
+                self?.insert(sn.expansion)
+                self?.closePanel()
+            }
             b.contentHorizontalAlignment = .leading
             b.contentEdgeInsets = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
             b.heightAnchor.constraint(equalToConstant: 40).isActive = true
-            b.addAction(UIAction { [weak self] _ in self?.insert(sn.expansion); self?.closePanel() }, for: .touchUpInside)
             list.addArrangedSubview(b)
         }
         v.addArrangedSubview(scroll)
