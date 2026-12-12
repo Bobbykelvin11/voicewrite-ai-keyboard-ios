@@ -1166,13 +1166,13 @@ final class KeyboardViewController: UIInputViewController {
             replies = SmartReplies.categories[replyCategory - 1].replies
         }
         for r in replies {
-            let b = panelButton(r, icon: nil)
+            let tappable = !r.hasPrefix("Copy the message")
+            let b = panelButton(r, icon: nil) { [weak self] in if tappable { self?.insertReply(r) } }
             b.titleLabel?.numberOfLines = 2
             b.titleLabel?.font = .systemFont(ofSize: 14)
             b.contentHorizontalAlignment = .leading
             b.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
             b.heightAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
-            if !r.hasPrefix("Copy the message") { b.addAction(UIAction { [weak self] _ in self?.insertReply(r) }, for: .touchUpInside) }
             v.addArrangedSubview(b)
         }
     }
