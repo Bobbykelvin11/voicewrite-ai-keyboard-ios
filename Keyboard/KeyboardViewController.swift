@@ -232,12 +232,7 @@ final class KeyboardViewController: UIInputViewController {
             third.append(contentsOf: punct)
             third.append(KeySpec(.delete, 1.4))
             if mode == .numbers {
-                return [letters("1234567890"), letters("-/:;()        case .numbers:
-            return [letters("1234567890"), letters("-/:;()$&@\""),
-                    [KeySpec(.symbols, 1.4)] + letters(".,?!'") .map { KeySpec($0.kind, 1.38) } + [KeySpec(.delete, 1.4)], bottom]
-        case .symbols:
-            return [letters("[]{}#%^*+="), letters("_\\|~<>€£₦•"),
-                    [KeySpec(.numbers, 1.4)] + letters(".,?!'").map { KeySpec($0.kind, 1.38) } + [KeySpec(.delete, 1.4)], bottom]@\""), third, bottom]
+                return [letters("1234567890"), letters("-/:;()$&@\""), third, bottom]
             }
             return [letters("[]{}#%^*+="), letters("_\\|~<>€£₦•"), third, bottom]
         }
